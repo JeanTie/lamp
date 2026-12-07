@@ -330,63 +330,94 @@ bool test_nn_get_output(void) {
     return ok;
 }
 
+// Real gradient check: compares the analytic gradients produced by
+// lamp_nn_backprop against central-difference numerical gradients of the loss.
+//
+// Convention note: lamp_nn_loss returns the mean of per-sample sum((a - t)^2),
+// while backprop's output delta is (a - t) * f'(z) - the gradient of HALF that
+// loss. So grad_w / grad_b must equal the numerical gradient of loss / 2.
+//
+// Important: an actual weight update (learning_rate > 0) runs BEFORE the check.
+// A single gradient call on a freshly allocated network cannot catch cached
+// values (e.g. weight_trans) that only go stale once weights have changed.
 bool test_nn_backprop_gradient_check(void) {
     srand(42);
     size_t arch[] = {2, 3, 1};
     LampNN *nn = lamp_nn_alloc(arch, sizeof(arch) / sizeof(arch[0]));
+    lamp_nn_set_activation(nn, &LAMP_ACTIVATION_SIGMOID);
 
     float input_data[] = {0.5f, 0.3f};
     float target_data[] = {0.9f};
     LampMatrix *input = lamp_mat_alloc_from_array(1, 2, input_data);
     LampMatrix *target = lamp_mat_alloc_from_array(1, 1, target_data);
 
-    lamp_nn_set_activation(nn, &LAMP_ACTIVATION_SIGMOID);
+    // Phase 1: two real training steps so weights move away from their
+    // initial (alloc-time) values.
+    LAMP_FLOAT_TYPE unused_loss = 0.0f;
+    lamp_nn_backprop(nn, input, target, 1.0f, &unused_loss);
+    lamp_nn_backprop(nn, input, target, 1.0f, &unused_loss);
+
+    // Phase 2: gradient-only pass (learning_rate == 0 leaves weights untouched)
+    // and fill grad_w / grad_b with the analytic gradients.
+    lamp_nn_backprop(nn, input, target, 0.0f, &unused_loss);
+
+    const LAMP_FLOAT_TYPE eps = 1e-3f;
+    const LAMP_FLOAT_TYPE rel_tol = 1e-2f;
+    bool ok = LAMP_TEST_PASSED;
 
     for (size_t c = 0; c < nn->connection_count; ++c) {
-        lamp_mat_rand(nn->connections[c].weights);
-        lamp_mat_rand(nn->connections[c].bias);
-    }
+        LampNNConnection *conn = &nn->connections[c];
 
-    for (size_t j = 0; j < input->num_cols; ++j) {
-        LAMP_MAT_ELEMENT_AT(nn->layers[0].activations, j, 0) = input->elements[j];
-    }
+        for (size_t i = 0; i < conn->weights->num_rows; ++i) {
+            for (size_t j = 0; j < conn->weights->num_cols; ++j) {
+                size_t idx = i * conn->weights->num_cols + j;
+                LAMP_FLOAT_TYPE w_orig = conn->weights->elements[idx];
 
-    lamp_nn_forward(nn);
-
-    // Verify modifying weights changes loss for EACH connection using dynamic connection_count
-    LAMP_FLOAT_TYPE epsilon = 1e-5f;
-
-    for (size_t c = 0; c < nn->connection_count; ++c) {
-        LampMatrix *conn_weights = nn->connections[c].weights;
-        size_t rows = conn_weights->num_rows;
-        size_t cols = conn_weights->num_cols;
-
-        for (size_t i = 0; i < rows; ++i) {
-            for (size_t j = 0; j < cols; ++j) {
-                size_t idx = i * cols + j;
-                LAMP_FLOAT_TYPE w_orig = conn_weights->elements[idx];
-                conn_weights->elements[idx] = w_orig + epsilon;
-
-                lamp_nn_forward(nn);
+                conn->weights->elements[idx] = w_orig + eps;
                 LAMP_FLOAT_TYPE loss_plus = lamp_nn_loss(nn, input, target);
-
-                conn_weights->elements[idx] = w_orig - epsilon;
-                lamp_nn_forward(nn);
+                conn->weights->elements[idx] = w_orig - eps;
                 LAMP_FLOAT_TYPE loss_minus = lamp_nn_loss(nn, input, target);
+                conn->weights->elements[idx] = w_orig;
 
-                conn_weights->elements[idx] = w_orig;
-
-                // Flag truly zero gradients (weight has no effect on loss)
-                if (fabs(loss_plus - loss_minus) < 1e-9f) {
-                    printf("ZERO-GRADIENT: Connection %zu weight [%zu][%zu] diff=%.10f\n",
-                           c, i, j, loss_plus - loss_minus);
+                LAMP_FLOAT_TYPE numerical = (loss_plus - loss_minus) / (2.0f * eps) * 0.5f;
+                LAMP_FLOAT_TYPE analytic = conn->grad_w->elements[idx];
+                LAMP_FLOAT_TYPE rel_err =
+                        fabs(analytic - numerical) / (fabs(analytic) + fabs(numerical) + 1e-6f);
+                if (rel_err > rel_tol) {
+                    printf("GRADIENT MISMATCH: conn %zu weight [%zu][%zu] "
+                           "analytic=%.6f numerical=%.6f rel_err=%.4f\n",
+                           c, i, j, analytic, numerical, rel_err);
+                    ok = LAMP_TEST_FAILED;
                 }
+            }
+        }
+
+        for (size_t i = 0; i < conn->bias->num_rows; ++i) {
+            LAMP_FLOAT_TYPE b_orig = conn->bias->elements[i];
+
+            conn->bias->elements[i] = b_orig + eps;
+            LAMP_FLOAT_TYPE loss_plus = lamp_nn_loss(nn, input, target);
+            conn->bias->elements[i] = b_orig - eps;
+            LAMP_FLOAT_TYPE loss_minus = lamp_nn_loss(nn, input, target);
+            conn->bias->elements[i] = b_orig;
+
+            LAMP_FLOAT_TYPE numerical = (loss_plus - loss_minus) / (2.0f * eps) * 0.5f;
+            LAMP_FLOAT_TYPE analytic = conn->grad_b->elements[i];
+            LAMP_FLOAT_TYPE rel_err =
+                    fabs(analytic - numerical) / (fabs(analytic) + fabs(numerical) + 1e-6f);
+            if (rel_err > rel_tol) {
+                printf("GRADIENT MISMATCH: conn %zu bias [%zu] "
+                       "analytic=%.6f numerical=%.6f rel_err=%.4f\n",
+                       c, i, analytic, numerical, rel_err);
+                ok = LAMP_TEST_FAILED;
             }
         }
     }
 
+    lamp_mat_free(input);
+    lamp_mat_free(target);
     lamp_nn_free(nn);
-    return LAMP_TEST_PASSED;
+    return ok;
 }
 
 static LampTest nn_tests[] = {
