@@ -268,6 +268,7 @@ void lamp_nn_forward(LampNN *nn) {
         LampNNConnection *conn = &nn->connections[i];
         lamp_mat_multiply_into(conn->layer_end->activations, conn->weights,
                                conn->layer_begin->activations);
+        lamp_mat_add(conn->layer_end->activations, conn->bias);
         // Cache pre-activation Z = W*A_prev + B before applying activation
         lamp_mat_copy_into(conn->layer_end->pre_activations, conn->layer_end->activations);
 
