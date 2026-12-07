@@ -390,9 +390,22 @@ void lamp_nn_backprop(LampNN *nn, const LampMatrix *input, const LampMatrix *tar
     size_t num_samples = input->num_rows;
 
     // Zero pre-allocated gradient accumulators (must start fresh each backprop)
+    // and refresh the cached weight transpose in place (dimensions never change,
+    // so this stays malloc-free). Refreshing here rather than after weight
+    // updates keeps weight_trans valid even if the caller mutated weights
+    // directly (tests/examples do this); see gradient-check test.
     for (size_t c = 0; c < nn->connection_count; ++c) {
-        lamp_mat_fill_with(nn->connections[c].grad_w, 0.0f);
-        lamp_mat_fill_with(nn->connections[c].grad_b, 0.0f);
+        LampNNConnection *conn = &nn->connections[c];
+        lamp_mat_fill_with(conn->grad_w, 0.0f);
+        lamp_mat_fill_with(conn->grad_b, 0.0f);
+
+        LampMatrix *w = conn->weights;
+        LampMatrix *w_trans = conn->weight_trans;
+        for (size_t i = 0; i < w->num_rows; ++i) {
+            for (size_t j = 0; j < w->num_cols; ++j) {
+                LAMP_MAT_ELEMENT_AT(w_trans, j, i) = LAMP_MAT_ELEMENT_AT(w, i, j);
+            }
+        }
     }
 
     // Process each training sample
