@@ -84,9 +84,9 @@ int main() {
         LampMatrix *target = lamp_mat_alloc_from_array(input->num_rows, 1, targs[i]);
 
         // Re-initialize weights for each gate
-        for (int j = 0; j < nn->connection_count; ++j) {
-            lamp_mat_rand(nn->connections[j].weights);
-            lamp_mat_rand(nn->connections[j].bias);
+        for (size_t j = 1; j < nn->layer_count; ++j) {
+            lamp_mat_rand(nn->layers[j].params.weights);
+            lamp_mat_rand(nn->layers[j].params.bias);
         }
 
         LampNNTrainingConfig config = lamp_nn_configure_training(LEARNING_RATE, 1.0f, LAMP_TRAIN_BACKPROP);

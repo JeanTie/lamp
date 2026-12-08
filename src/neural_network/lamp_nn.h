@@ -26,37 +26,38 @@
 
 #include "../linear_algebra/lamp_matrix.h"
 
-// Basic building block of the nn that defines its "structure".
-// A layer contains artificial neurons - most of the time depicted as circles.
-// These neurons are "activated". For our purpose activation describes a value
-// between 0 (not activated) and 1 (fully activated).
-typedef struct {
-    LampMatrix *activations;
-    LampMatrix *pre_activations;  // Z = W*A_prev + B (cached from forward pass)
-} LampNNLayer;
-
-// A connection in this context describes the - well - connection between two layers.
-// Those are mostly depicted as simple straight lines from one node of a layer to all other nodes of another layer.
-// For the ease of understanding we think of the layers as a beginning and end point of the connection.
-typedef struct {
-    LampNNLayer *layer_begin;
-    LampNNLayer *layer_end;
-    LampMatrix *weights;
-    LampMatrix *bias;
-    LampMatrix *grad_w;
-    LampMatrix *grad_b;
-    LampMatrix *weight_trans;
-} LampNNConnection;
-
-// The neural network combining layers and connections in one convenient structure.
-// For easy reference we also store the number of individual layers, as well as the
-// amount of connections.
 typedef struct {
     LAMP_FLOAT_TYPE (*activate)(LAMP_FLOAT_TYPE x);
     LAMP_FLOAT_TYPE (*derivative)(LAMP_FLOAT_TYPE x);
     const char *name;
     float learning_rate;
 } LampNNActivationConfig;
+
+// A layer contains artificial neurons - most of the time depicted as circles.
+// These neurons are "activated". For our purpose activation describes a value
+// between 0 (not activated) and 1 (fully activated).
+typedef struct {
+    LampMatrix *activations;
+    LampMatrix *pre_activations;  // Z = W*A_prev + B (cached from forward pass)
+} LampNNLayerState;
+
+// Weights shape: [rows = this layer's neurons, cols = previous layer's neurons].
+// All pointers are NULL for layer 0 (the input layer), which has no params.
+typedef struct {
+    LampMatrix *weights;
+    LampMatrix *bias;         // [rows, 1]
+    LampMatrix *grad_w;
+    LampMatrix *grad_b;
+    LampMatrix *weight_trans; // transpose of weights, refreshed at the start of each backprop
+} LampNNLayerParams;
+
+// Layer 0 is the input layer: activations only, params and config are NULL.
+// Each layer i >= 1 owns the weights and bias of the connection from layer i-1.
+typedef struct {
+    LampNNLayerState state;
+    LampNNLayerParams params;
+    const LampNNActivationConfig *config; // NULL for the input layer
+} LampNNLayer;
 
 typedef enum {
     LAMP_TRAIN_BACKPROP,
@@ -72,7 +73,7 @@ typedef struct {
     LAMP_FLOAT_TYPE target_loss;       // 0.0 = run to max_epochs
 } LampNNTrainingConfig;
 
-// Bump allocator — embedded in LampNN, owned and freed by it.
+// Bump allocator - embedded in LampNN, owned and freed by it.
 typedef struct {
     void *ptr;
     size_t capacity;
@@ -82,16 +83,11 @@ typedef struct {
 typedef struct {
     LampNNLayer *layers;
     size_t layer_count;
-    LampNNConnection *connections;
-    size_t connection_count;
-
-    /* Activation function config — applied to every layer */
-    const LampNNActivationConfig *config;
 
     LampArena arena;
 } LampNN;
 
-/* Predefined activation function configs — use with lamp_nn_set_activation */
+/* Predefined activation function configs - use with lamp_nn_set_activation */
 extern LampNNActivationConfig LAMP_ACTIVATION_SIGMOID;
 extern LampNNActivationConfig LAMP_ACTIVATION_RELU;
 extern LampNNActivationConfig LAMP_ACTIVATION_TANH;
@@ -107,7 +103,11 @@ LampNN *lamp_nn_alloc(const size_t architecture[], size_t layer_count);
 // Equivalent to lamp_nn_alloc with [input, h1, ..., hn, output] and count == n + 2.
 LampNN *lamp_nn_alloc_with(size_t input_nodes, size_t hidden_layers, const size_t hidden_activations[], size_t output_nodes);
 
+// Set the activation config for every trainable layer (layers 1..layer_count-1).
 void lamp_nn_set_activation(LampNN *nn, const LampNNActivationConfig *config);
+
+// Set the activation config for a single trainable layer (layer_index >= 1).
+void lamp_nn_layer_set_activation(LampNN *nn, size_t layer_index, const LampNNActivationConfig *config);
 
 void lamp_nn_free(LampNN *nn);
 

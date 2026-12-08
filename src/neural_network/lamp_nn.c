@@ -39,38 +39,38 @@ LampNN *lamp_nn_alloc(const size_t architecture[], size_t layer_count) {
     assert(nn != NULL);
 
     nn->layer_count = layer_count;
-    nn->connection_count = layer_count - 1; // 2 layers are connected by 1 connection
 
-    nn->layers = malloc(sizeof(LampNNLayer) * nn->layer_count);
-    nn->connections = malloc(sizeof(LampNNConnection) * nn->connection_count);
+    // calloc: layer 0 must have NULL params and NULL config
+    nn->layers = calloc(nn->layer_count, sizeof(LampNNLayer));
+    assert(nn->layers != NULL);
 
     for (size_t i = 0; i < nn->layer_count; i++) {
-        nn->layers[i].activations = lamp_mat_alloc(architecture[i], 1);
-        nn->layers[i].pre_activations = lamp_mat_alloc(architecture[i], 1);
+        nn->layers[i].state.activations = lamp_mat_alloc(architecture[i], 1);
+        nn->layers[i].state.pre_activations = lamp_mat_alloc(architecture[i], 1);
     }
 
-    for (size_t j = 0; j < nn->connection_count; ++j) {
-        LampNNConnection *conn = &nn->connections[j];
-        conn->layer_begin = &nn->layers[j];
-        conn->layer_end = &nn->layers[j + 1];
-        conn->weights = lamp_mat_alloc(conn->layer_end->activations->num_rows,
-                                       conn->layer_begin->activations->num_rows);
-        conn->bias = lamp_mat_alloc(nn->layers[j + 1].activations->num_rows, 1);
-        lamp_mat_rand(conn->weights);
-        lamp_mat_rand(conn->bias);
+    // Params for layers i >= 1 (layer 0 is the input layer)
+    for (size_t i = 1; i < nn->layer_count; i++) {
+        LampNNLayerParams *params = &nn->layers[i].params;
+        params->weights = lamp_mat_alloc(architecture[i], architecture[i - 1]);
+        params->bias = lamp_mat_alloc(architecture[i], 1);
+        lamp_mat_rand(params->weights);
+        lamp_mat_rand(params->bias);
 
         // Pre-allocate gradient accumulators (zero-filled)
-        conn->grad_w = lamp_mat_alloc(conn->weights->num_rows, conn->weights->num_cols);
-        lamp_mat_fill_with(conn->grad_w, 0.0f);
-        conn->grad_b = lamp_mat_alloc(conn->bias->num_rows, conn->bias->num_cols);
-        lamp_mat_fill_with(conn->grad_b, 0.0f);
+        params->grad_w = lamp_mat_alloc(params->weights->num_rows, params->weights->num_cols);
+        lamp_mat_fill_with(params->grad_w, 0.0f);
+        params->grad_b = lamp_mat_alloc(params->bias->num_rows, params->bias->num_cols);
+        lamp_mat_fill_with(params->grad_b, 0.0f);
 
         // Cache weight transpose for backprop
-        conn->weight_trans = lamp_mat_alloc_transpose(conn->weights);
+        params->weight_trans = lamp_mat_alloc_transpose(params->weights);
     }
 
-    /* Default to sigmoid activation */
-    nn->config = &LAMP_ACTIVATION_SIGMOID;
+    /* Default to sigmoid activation for every trainable layer */
+    for (size_t i = 1; i < nn->layer_count; i++) {
+        nn->layers[i].config = &LAMP_ACTIVATION_SIGMOID;
+    }
 
     // Arena for per-sample temporaries
     size_t arena_cap = nn_arena_capacity(nn);
@@ -150,24 +150,25 @@ static size_t nn_arena_capacity(const LampNN *nn) {
     cap += nn->layer_count * sizeof(LampMatrix *);
     for (size_t i = 0; i < nn->layer_count; ++i) {
         cap += sizeof(LampMatrix);
-        cap += nn->layers[i].activations->num_rows * sizeof(LAMP_FLOAT_TYPE);
+        cap += nn->layers[i].state.activations->num_rows * sizeof(LAMP_FLOAT_TYPE);
     }
 
-    for (size_t c = 0; c < nn->connection_count; ++c) {
-        LampMatrix *w = nn->connections[c].weights;
-        LampMatrix *b = nn->connections[c].bias;
+    // Per-sample temporaries for the deltas and gradient accumulation of layer i
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        LampMatrix *w = nn->layers[i].params.weights;
+        LampMatrix *b = nn->layers[i].params.bias;
 
         cap += sizeof(LampMatrix);
         cap += w->num_cols * w->num_rows * sizeof(LAMP_FLOAT_TYPE);
 
-        if (c > 0) {
+        if (i > 1) {
             cap += sizeof(LampMatrix);
-            cap += nn->layers[c].activations->num_rows * sizeof(LAMP_FLOAT_TYPE);
+            cap += nn->layers[i - 1].state.activations->num_rows * sizeof(LAMP_FLOAT_TYPE);
         }
 
         cap += sizeof(LampMatrix);
-        cap += nn->connections[c].layer_begin->activations->num_rows *
-               nn->connections[c].layer_begin->activations->num_cols * sizeof(LAMP_FLOAT_TYPE);
+        cap += nn->layers[i - 1].state.activations->num_rows *
+               nn->layers[i - 1].state.activations->num_cols * sizeof(LAMP_FLOAT_TYPE);
 
         cap += sizeof(LampMatrix);
         cap += b->num_rows * w->num_cols * sizeof(LAMP_FLOAT_TYPE);
@@ -182,22 +183,23 @@ static size_t nn_arena_capacity(const LampNN *nn) {
 void lamp_nn_free(LampNN *nn) {
     assert(nn != NULL);
 
-    for (size_t i = 0; i < nn->connection_count; i++) {
-        lamp_mat_free(nn->connections[i].weights);
-        lamp_mat_free(nn->connections[i].bias);
-        lamp_mat_free(nn->connections[i].grad_w);
-        lamp_mat_free(nn->connections[i].grad_b);
-        lamp_mat_free(nn->connections[i].weight_trans);
+    // Layer 0 (input) has no params; layers i >= 1 own them
+    for (size_t i = 1; i < nn->layer_count; i++) {
+        LampNNLayerParams *params = &nn->layers[i].params;
+        lamp_mat_free(params->weights);
+        lamp_mat_free(params->bias);
+        lamp_mat_free(params->grad_w);
+        lamp_mat_free(params->grad_b);
+        lamp_mat_free(params->weight_trans);
     }
 
     nn_arena_free(&nn->arena);
 
     for (size_t j = 0; j < nn->layer_count; ++j) {
-        lamp_mat_free(nn->layers[j].activations);
-        lamp_mat_free(nn->layers[j].pre_activations);
+        lamp_mat_free(nn->layers[j].state.activations);
+        lamp_mat_free(nn->layers[j].state.pre_activations);
     }
 
-    free(nn->connections);
     free(nn->layers);
     free(nn);
 }
@@ -254,28 +256,36 @@ LampNNActivationConfig LAMP_ACTIVATION_TANH = {
 
 void lamp_nn_set_activation(LampNN *nn, const LampNNActivationConfig *config) {
     assert(nn != NULL && config != NULL);
-    nn->config = config;
+    for (size_t i = 1; i < nn->layer_count; i++) {
+        nn->layers[i].config = config;
+    }
+}
+
+void lamp_nn_layer_set_activation(LampNN *nn, size_t layer_index, const LampNNActivationConfig *config) {
+    assert(nn != NULL && config != NULL);
+    assert(layer_index >= 1 && layer_index < nn->layer_count); // layer 0 is the input layer
+    nn->layers[layer_index].config = config;
 }
 
 void lamp_nn_forward(LampNN *nn) {
     assert(nn != NULL);
     // In the forward pass we perform
     // [w.rows, w.cols] * [in.rows, in.cols] + [b] = [a]
-    // weights * layer_begin + bias = activation
+    // weights * previous layer activations + bias = activation
     // for each layer
 
-    for (size_t i = 0; i < nn->connection_count; ++i) {
-        LampNNConnection *conn = &nn->connections[i];
-        lamp_mat_multiply_into(conn->layer_end->activations, conn->weights,
-                               conn->layer_begin->activations);
-        lamp_mat_add(conn->layer_end->activations, conn->bias);
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        LampNNLayer *layer = &nn->layers[i];
+        lamp_mat_multiply_into(layer->state.activations, layer->params.weights,
+                               nn->layers[i - 1].state.activations);
+        lamp_mat_add(layer->state.activations, layer->params.bias);
         // Cache pre-activation Z = W*A_prev + B before applying activation
-        lamp_mat_copy_into(conn->layer_end->pre_activations, conn->layer_end->activations);
+        lamp_mat_copy_into(layer->state.pre_activations, layer->state.activations);
 
-        for (size_t j = 0; j < conn->layer_end->activations->num_rows; ++j) {
-            for (size_t k = 0; k < conn->layer_end->activations->num_cols; ++k) {
-                LAMP_MAT_ELEMENT_AT(conn->layer_end->activations, j, k) = nn->config->activate(
-                    LAMP_MAT_ELEMENT_AT(conn->layer_end->activations, j, k));
+        for (size_t j = 0; j < layer->state.activations->num_rows; ++j) {
+            for (size_t k = 0; k < layer->state.activations->num_cols; ++k) {
+                LAMP_MAT_ELEMENT_AT(layer->state.activations, j, k) = layer->config->activate(
+                    LAMP_MAT_ELEMENT_AT(layer->state.activations, j, k));
             }
         }
     }
@@ -283,12 +293,12 @@ void lamp_nn_forward(LampNN *nn) {
 
 void lamp_nn_forward_single(LampNN *nn, const LampMatrix *sample) {
     assert(nn != NULL && sample != NULL);
-    const size_t input_size = nn->layers[0].activations->num_rows;
+    const size_t input_size = nn->layers[0].state.activations->num_rows;
     assert(sample->num_rows == input_size);
     assert(sample->num_cols == 1);
 
     for (size_t i = 0; i < input_size; ++i) {
-        LAMP_MAT_ELEMENT_AT(nn->layers[0].activations, i, 0) =
+        LAMP_MAT_ELEMENT_AT(nn->layers[0].state.activations, i, 0) =
             LAMP_MAT_ELEMENT_AT(sample, i, 0);
     }
 
@@ -297,13 +307,13 @@ void lamp_nn_forward_single(LampNN *nn, const LampMatrix *sample) {
 
 const LampMatrix *lamp_nn_get_output(const LampNN *nn) {
     assert(nn != NULL && nn->layer_count > 0);
-    return nn->layers[nn->layer_count - 1].activations;
+    return nn->layers[nn->layer_count - 1].state.activations;
 }
 
 LAMP_FLOAT_TYPE lamp_nn_loss(LampNN *nn, const LampMatrix *input, const LampMatrix *target) {
     assert(nn != NULL && input != NULL && target != NULL);
     assert(input->num_rows == target->num_rows);
-    assert(target->num_cols == nn->layers[nn->layer_count - 1].activations->num_rows);
+    assert(target->num_cols == nn->layers[nn->layer_count - 1].state.activations->num_rows);
 
     // Loss calculation using mean squared error
     // Loss describes the difference of the calculated value of the nn and the target value out
@@ -312,13 +322,13 @@ LAMP_FLOAT_TYPE lamp_nn_loss(LampNN *nn, const LampMatrix *input, const LampMatr
     for (size_t i = 0; i < input->num_rows; ++i) {
         // For each sample
         for (size_t j = 0; j < input->num_cols; ++j) {
-            LAMP_MAT_ELEMENT_AT(nn->layers[0].activations, j, 0)
+            LAMP_MAT_ELEMENT_AT(nn->layers[0].state.activations, j, 0)
                     = LAMP_MAT_ELEMENT_AT(input, i, j);
         }
 
         lamp_nn_forward(nn);
 
-        LampMatrix *output = nn->layers[nn->layer_count - 1].activations;
+        LampMatrix *output = nn->layers[nn->layer_count - 1].state.activations;
         for (size_t j = 0; j < target->num_cols; ++j) {
             LAMP_FLOAT_TYPE diff =
                     LAMP_MAT_ELEMENT_AT(output, j, 0) -
@@ -336,7 +346,7 @@ static LAMP_FLOAT_TYPE lamp_nn_loss_from_cache(const LampNN *nn, const LampMatri
     assert(num_samples > 0);
 
     LAMP_FLOAT_TYPE loss = 0.0f;
-    LampMatrix *output = nn->layers[nn->layer_count - 1].activations;
+    LampMatrix *output = nn->layers[nn->layer_count - 1].state.activations;
 
     for (size_t j = 0; j < target->num_cols; ++j) {
         LAMP_FLOAT_TYPE diff =
@@ -355,9 +365,8 @@ void lamp_nn_apply_finite_diff_gradients(LampNN *nn, const LampMatrix *input, co
     LAMP_FLOAT_TYPE init_loss = lamp_nn_loss(nn, input, target);
     LAMP_FLOAT_TYPE original_value;
 
-    for (size_t i = 0; i < nn->connection_count; ++i) {
-        LampNNConnection *conn = &nn->connections[i];
-        LampMatrix *weights = conn->weights;
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        LampMatrix *weights = nn->layers[i].params.weights;
 
         for (size_t j = 0; j < weights->num_rows; ++j) {
             for (size_t k = 0; k < weights->num_cols; ++k) {
@@ -369,7 +378,7 @@ void lamp_nn_apply_finite_diff_gradients(LampNN *nn, const LampMatrix *input, co
             }
         }
 
-        LampMatrix *bias = conn->bias;
+        LampMatrix *bias = nn->layers[i].params.bias;
         for (size_t j = 0; j < bias->num_rows; ++j) {
             for (size_t k = 0; k < bias->num_cols; ++k) {
                 original_value = LAMP_MAT_ELEMENT_AT(bias, j, k);
@@ -389,18 +398,16 @@ void lamp_nn_backprop(LampNN *nn, const LampMatrix *input, const LampMatrix *tar
 
     size_t num_samples = input->num_rows;
 
-    // Zero pre-allocated gradient accumulators (must start fresh each backprop)
-    // and refresh the cached weight transpose in place (dimensions never change,
-    // so this stays malloc-free). Refreshing here rather than after weight
-    // updates keeps weight_trans valid even if the caller mutated weights
-    // directly (tests/examples do this); see gradient-check test.
-    for (size_t c = 0; c < nn->connection_count; ++c) {
-        LampNNConnection *conn = &nn->connections[c];
-        lamp_mat_fill_with(conn->grad_w, 0.0f);
-        lamp_mat_fill_with(conn->grad_b, 0.0f);
+    // Zero the grad accumulators and refresh weight_trans in place (malloc-free).
+    // Refreshing at the start keeps weight_trans valid even if the caller
+    // mutated weights directly (tests/examples do this).
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        LampNNLayerParams *params = &nn->layers[i].params;
+        lamp_mat_fill_with(params->grad_w, 0.0f);
+        lamp_mat_fill_with(params->grad_b, 0.0f);
 
-        LampMatrix *w = conn->weights;
-        LampMatrix *w_trans = conn->weight_trans;
+        LampMatrix *w = params->weights;
+        LampMatrix *w_trans = params->weight_trans;
         for (size_t i = 0; i < w->num_rows; ++i) {
             for (size_t j = 0; j < w->num_cols; ++j) {
                 LAMP_MAT_ELEMENT_AT(w_trans, j, i) = LAMP_MAT_ELEMENT_AT(w, i, j);
@@ -413,19 +420,16 @@ void lamp_nn_backprop(LampNN *nn, const LampMatrix *input, const LampMatrix *tar
     for (size_t s = 0; s < num_samples; ++s) {
         // Set input for this sample (row of input matrix → column vector)
         for (size_t j = 0; j < input->num_cols; ++j) {
-            LAMP_MAT_ELEMENT_AT(nn->layers[0].activations, j, 0) =
+            LAMP_MAT_ELEMENT_AT(nn->layers[0].state.activations, j, 0) =
                     LAMP_MAT_ELEMENT_AT(input, s, j);
         }
 
         lamp_nn_forward(nn);
 
-        // Pre-activations are cached in forward pass — no redundant matmul needed.
-        // Delta computation reads from nn->layers[].pre_activations below.
-
         // Accumulate loss for this sample (before activation)
         if (out_loss != NULL) {
             LAMP_FLOAT_TYPE sample_loss = 0.0f;
-            LampMatrix *output = nn->layers[nn->layer_count - 1].activations;
+            LampMatrix *output = nn->layers[nn->layer_count - 1].state.activations;
             for (size_t j = 0; j < target->num_cols; ++j) {
                 LAMP_FLOAT_TYPE diff =
                     LAMP_MAT_ELEMENT_AT(output, j, 0) -
@@ -440,48 +444,47 @@ void lamp_nn_backprop(LampNN *nn, const LampMatrix *input, const LampMatrix *tar
 
         for (size_t i = 0; i < nn->layer_count; ++i) {
             delta[i] = nn_arena_alloc(&nn->arena, sizeof(LampMatrix));
-            delta[i]->num_rows = nn->layers[i].activations->num_rows;
-            delta[i]->num_cols = nn->layers[i].activations->num_cols;
+            delta[i]->num_rows = nn->layers[i].state.activations->num_rows;
+            delta[i]->num_cols = nn->layers[i].state.activations->num_cols;
             delta[i]->elements = nn_arena_alloc(&nn->arena,
-                nn->layers[i].activations->num_rows * nn->layers[i].activations->num_cols * sizeof(LAMP_FLOAT_TYPE));
+                nn->layers[i].state.activations->num_rows * nn->layers[i].state.activations->num_cols * sizeof(LAMP_FLOAT_TYPE));
             for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(delta[i]); ++e) {
                 delta[i]->elements[e] = 0.0f;
             }
         }
 
         size_t out_idx = nn->layer_count - 1;
-        LampMatrix *output = nn->layers[out_idx].activations;
+        LampMatrix *output = nn->layers[out_idx].state.activations;
         for (size_t i = 0; i < output->num_rows; ++i) {
             LAMP_FLOAT_TYPE act = LAMP_MAT_ELEMENT_AT(output, i, 0);
-            LAMP_FLOAT_TYPE pre_act = LAMP_MAT_ELEMENT_AT(nn->layers[out_idx].pre_activations, i, 0);
+            LAMP_FLOAT_TYPE pre_act = LAMP_MAT_ELEMENT_AT(nn->layers[out_idx].state.pre_activations, i, 0);
             LAMP_FLOAT_TYPE tgt = LAMP_MAT_ELEMENT_AT(target, s, i);
-            LAMP_MAT_ELEMENT_AT(delta[out_idx], i, 0) = (act - tgt) * nn->config->derivative(pre_act);
+            LAMP_MAT_ELEMENT_AT(delta[out_idx], i, 0) = (act - tgt) * nn->layers[out_idx].config->derivative(pre_act);
         }
 
-        for (int c = (int) nn->connection_count - 1; c >= 0; --c) {
-            if (c > 0) {
-                LampMatrix *w_trans = nn->connections[c].weight_trans;
+        // Propagate deltas backwards; layer 0 needs none (no params), so stop at i = 2.
+        for (size_t i = nn->layer_count - 1; i >= 2; --i) {
+            LampMatrix *w_trans = nn->layers[i].params.weight_trans;
 
-                /* delta_in from arena */
-                LampMatrix *delta_in = nn_arena_alloc(&nn->arena, sizeof(LampMatrix));
-                delta_in->num_rows = nn->layers[c].activations->num_rows;
-                delta_in->num_cols = 1;
-                delta_in->elements = nn_arena_alloc(&nn->arena,
-                    nn->layers[c].activations->num_rows * sizeof(LAMP_FLOAT_TYPE));
+            /* delta_in from arena */
+            LampMatrix *delta_in = nn_arena_alloc(&nn->arena, sizeof(LampMatrix));
+            delta_in->num_rows = nn->layers[i - 1].state.activations->num_rows;
+            delta_in->num_cols = 1;
+            delta_in->elements = nn_arena_alloc(&nn->arena,
+                nn->layers[i - 1].state.activations->num_rows * sizeof(LAMP_FLOAT_TYPE));
 
-                lamp_mat_multiply_into(delta_in, w_trans, delta[c + 1]);
+            lamp_mat_multiply_into(delta_in, w_trans, delta[i]);
 
-                for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(delta_in); ++e) {
-                    delta_in->elements[e] *= nn->config->derivative(
-                        nn->layers[c].pre_activations->elements[e]);
-                }
-                lamp_mat_copy_into(delta[c], delta_in);
+            for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(delta_in); ++e) {
+                delta_in->elements[e] *= nn->layers[i - 1].config->derivative(
+                    nn->layers[i - 1].state.pre_activations->elements[e]);
             }
+            lamp_mat_copy_into(delta[i - 1], delta_in);
         }
 
-        for (size_t c = 0; c < nn->connection_count; ++c) {
-            LampMatrix *a_in = nn->connections[c].layer_begin->activations;
-            LampMatrix *d_out = delta[c + 1];
+        for (size_t i = 1; i < nn->layer_count; ++i) {
+            LampMatrix *a_in = nn->layers[i - 1].state.activations;
+            LampMatrix *d_out = delta[i];
 
             LampMatrix *a_in_trans = nn_arena_alloc(&nn->arena, sizeof(LampMatrix));
             a_in_trans->num_rows = a_in->num_cols;
@@ -503,12 +506,12 @@ void lamp_nn_backprop(LampNN *nn, const LampMatrix *input, const LampMatrix *tar
 
             lamp_mat_multiply_into(sample_grad, d_out, a_in_trans);
 
-            for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(nn->connections[c].grad_w); ++e) {
-                nn->connections[c].grad_w->elements[e] += sample_grad->elements[e];
+            for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(nn->layers[i].params.grad_w); ++e) {
+                nn->layers[i].params.grad_w->elements[e] += sample_grad->elements[e];
             }
 
-            for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(nn->connections[c].grad_b); ++e) {
-                nn->connections[c].grad_b->elements[e] += d_out->elements[e];
+            for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(nn->layers[i].params.grad_b); ++e) {
+                nn->layers[i].params.grad_b->elements[e] += d_out->elements[e];
             }
         }
 
@@ -520,15 +523,15 @@ void lamp_nn_backprop(LampNN *nn, const LampMatrix *input, const LampMatrix *tar
         *out_loss = total_loss / (LAMP_FLOAT_TYPE) num_samples;
     }
 
-    for (size_t c = 0; c < nn->connection_count; ++c) {
-        LampNNConnection *conn = &nn->connections[c];
-        for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(conn->weights); ++e) {
-            conn->weights->elements[e] -=
-                    learning_rate * conn->grad_w->elements[e] / (LAMP_FLOAT_TYPE) num_samples;
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        LampNNLayerParams *params = &nn->layers[i].params;
+        for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(params->weights); ++e) {
+            params->weights->elements[e] -=
+                    learning_rate * params->grad_w->elements[e] / (LAMP_FLOAT_TYPE) num_samples;
         }
-        for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(conn->bias); ++e) {
-            conn->bias->elements[e] -=
-                    learning_rate * conn->grad_b->elements[e] / (LAMP_FLOAT_TYPE) num_samples;
+        for (size_t e = 0; e < LAMP_MAT_NUM_ELEMENTS(params->bias); ++e) {
+            params->bias->elements[e] -=
+                    learning_rate * params->grad_b->elements[e] / (LAMP_FLOAT_TYPE) num_samples;
         }
     }
 }
@@ -537,17 +540,17 @@ void lamp_nn_print(const LampNN *nn) {
     assert(nn != NULL && nn->layer_count > 0);
 
     printf("\tinput:\n");
-    lamp_mat_print(nn->layers[0].activations);
+    lamp_mat_print(nn->layers[0].state.activations);
 
-    for (size_t i = 0; i < nn->connection_count; ++i) {
-        LampNNConnection *con = &nn->connections[i];
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        const LampNNLayer *layer = &nn->layers[i];
 
-        printf("\tw%zu\n", i + 1);
-        lamp_mat_print(con->weights);
-        printf("\tb%zu\n", i + 1);
-        lamp_mat_print(con->bias);
-        printf("\ta%zu\n", i + 1);
-        lamp_mat_print(con->layer_end->activations);
+        printf("\tw%zu\n", i);
+        lamp_mat_print(layer->params.weights);
+        printf("\tb%zu\n", i);
+        lamp_mat_print(layer->params.bias);
+        printf("\ta%zu\n", i);
+        lamp_mat_print(layer->state.activations);
     }
     printf("\n");
 }
@@ -556,20 +559,10 @@ void lamp_nn_print_architecture(const LampNN *nn) {
     assert(nn != NULL && nn->layer_count > 0);
 
     printf("\n=== Neural Network Architecture ===\n");
-    printf("Layers: %zu\n", nn->layer_count);
-    printf("Connections: %zu\n\n", nn->connection_count);
+    printf("Layers: %zu\n\n", nn->layer_count);
 
     for (size_t i = 0; i < nn->layer_count; ++i) {
-        printf("  Layer %zu: %zu neurons\n", i + 1, nn->layers[i].activations->num_rows);
-    }
-    printf("\n");
-
-    for (size_t i = 0; i < nn->connection_count; ++i) {
-        LampNNConnection *con = &nn->connections[i];
-        printf("  Connection %zu: Layer %zu -> Layer %zu (%zu input neurons, %zu output neurons)\n",
-               i + 1, i + 1, i + 2,
-               con->layer_begin->activations->num_rows,
-               con->layer_end->activations->num_rows);
+        printf("  Layer %zu: %zu neurons\n", i + 1, nn->layers[i].state.activations->num_rows);
     }
     printf("\n");
 }
@@ -640,8 +633,8 @@ LAMP_FLOAT_TYPE lamp_nn_train(LampNN *nn, const LampNNTrainingConfig *config,
 LAMP_FLOAT_TYPE lamp_nn_train_sample(LampNN *nn, const LampMatrix *sample_row,
                                       const LampMatrix *target_row, LAMP_FLOAT_TYPE learning_rate_override) {
     assert(nn != NULL && sample_row != NULL && target_row != NULL);
-    assert(sample_row->num_cols == nn->layers[0].activations->num_rows);
-    assert(target_row->num_cols == nn->layers[nn->layer_count - 1].activations->num_rows);
+    assert(sample_row->num_cols == nn->layers[0].state.activations->num_rows);
+    assert(target_row->num_cols == nn->layers[nn->layer_count - 1].state.activations->num_rows);
     assert(sample_row->num_rows == 1);
     assert(target_row->num_rows == 1);
 

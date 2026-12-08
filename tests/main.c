@@ -230,13 +230,14 @@ bool test_nn_alloc(void) {
         return LAMP_TEST_FAILED;
     }
 
-    if (nn->connection_count != nn->layer_count - 1) {
+    // Layer 0 (input) has no params or activation config
+    if (nn->layers[0].params.weights != NULL || nn->layers[0].config != NULL) {
         return LAMP_TEST_FAILED;
     }
 
-    if (nn->layers[0].activations->num_rows != arch[0] ||
-        nn->layers[1].activations->num_rows != arch[1] ||
-        nn->layers[2].activations->num_rows != arch[2]) {
+    if (nn->layers[0].state.activations->num_rows != arch[0] ||
+        nn->layers[1].state.activations->num_rows != arch[1] ||
+        nn->layers[2].state.activations->num_rows != arch[2]) {
         return LAMP_TEST_FAILED;
     }
 
@@ -256,13 +257,11 @@ bool test_nn_alloc_with(void) {
 
     if (nn_raw->layer_count != nn_with->layer_count) {
         ok = LAMP_TEST_FAILED;
-    } else if (nn_raw->connection_count != nn_with->connection_count) {
-        ok = LAMP_TEST_FAILED;
     }
 
     if (ok == LAMP_TEST_PASSED) {
         for (size_t i = 0; i < nn_raw->layer_count && ok == LAMP_TEST_PASSED; ++i) {
-            if (nn_raw->layers[i].activations->num_rows != nn_with->layers[i].activations->num_rows) {
+            if (nn_raw->layers[i].state.activations->num_rows != nn_with->layers[i].state.activations->num_rows) {
                 ok = LAMP_TEST_FAILED;
             }
         }
@@ -286,14 +285,14 @@ bool test_nn_forward_single(void) {
     const float sample_data[] = {1.0f, 0.8f};
     const LampMatrix *sample = lamp_mat_alloc_from_array(2, 1, sample_data);
 
-    LAMP_MAT_ELEMENT_AT(nn_raw->layers[0].activations, 0, 0) = LAMP_MAT_ELEMENT_AT(sample, 0, 0);
-    LAMP_MAT_ELEMENT_AT(nn_raw->layers[0].activations, 1, 0) = LAMP_MAT_ELEMENT_AT(sample, 1, 0);
+    LAMP_MAT_ELEMENT_AT(nn_raw->layers[0].state.activations, 0, 0) = LAMP_MAT_ELEMENT_AT(sample, 0, 0);
+    LAMP_MAT_ELEMENT_AT(nn_raw->layers[0].state.activations, 1, 0) = LAMP_MAT_ELEMENT_AT(sample, 1, 0);
     lamp_nn_forward(nn_raw);
 
     lamp_nn_forward_single(nn_test, sample);
 
-    const float out_a = LAMP_MAT_ELEMENT_AT(nn_raw->layers[nn_raw->layer_count - 1].activations, 0, 0);
-    const float out_b = LAMP_MAT_ELEMENT_AT(nn_test->layers[nn_test->layer_count - 1].activations, 0, 0);
+    const float out_a = LAMP_MAT_ELEMENT_AT(nn_raw->layers[nn_raw->layer_count - 1].state.activations, 0, 0);
+    const float out_b = LAMP_MAT_ELEMENT_AT(nn_test->layers[nn_test->layer_count - 1].state.activations, 0, 0);
 
     bool ok = LAMP_TEST_PASSED;
 
@@ -321,7 +320,7 @@ bool test_nn_get_output(void) {
     }
 
     // Verify it matches direct access to last layer activations
-    const LampMatrix *direct_output = nn->layers[nn->layer_count - 1].activations;
+    const LampMatrix *direct_output = nn->layers[nn->layer_count - 1].state.activations;
     if (output != direct_output) {
         ok = LAMP_TEST_FAILED;
     }
@@ -365,50 +364,50 @@ bool test_nn_backprop_gradient_check(void) {
     const LAMP_FLOAT_TYPE rel_tol = 1e-2f;
     bool ok = LAMP_TEST_PASSED;
 
-    for (size_t c = 0; c < nn->connection_count; ++c) {
-        LampNNConnection *conn = &nn->connections[c];
+    for (size_t i = 1; i < nn->layer_count; ++i) {
+        LampNNLayerParams *params = &nn->layers[i].params;
 
-        for (size_t i = 0; i < conn->weights->num_rows; ++i) {
-            for (size_t j = 0; j < conn->weights->num_cols; ++j) {
-                size_t idx = i * conn->weights->num_cols + j;
-                LAMP_FLOAT_TYPE w_orig = conn->weights->elements[idx];
+        for (size_t r = 0; r < params->weights->num_rows; ++r) {
+            for (size_t c = 0; c < params->weights->num_cols; ++c) {
+                size_t idx = r * params->weights->num_cols + c;
+                LAMP_FLOAT_TYPE w_orig = params->weights->elements[idx];
 
-                conn->weights->elements[idx] = w_orig + eps;
+                params->weights->elements[idx] = w_orig + eps;
                 LAMP_FLOAT_TYPE loss_plus = lamp_nn_loss(nn, input, target);
-                conn->weights->elements[idx] = w_orig - eps;
+                params->weights->elements[idx] = w_orig - eps;
                 LAMP_FLOAT_TYPE loss_minus = lamp_nn_loss(nn, input, target);
-                conn->weights->elements[idx] = w_orig;
+                params->weights->elements[idx] = w_orig;
 
                 LAMP_FLOAT_TYPE numerical = (loss_plus - loss_minus) / (2.0f * eps) * 0.5f;
-                LAMP_FLOAT_TYPE analytic = conn->grad_w->elements[idx];
+                LAMP_FLOAT_TYPE analytic = params->grad_w->elements[idx];
                 LAMP_FLOAT_TYPE rel_err =
                         fabs(analytic - numerical) / (fabs(analytic) + fabs(numerical) + 1e-6f);
                 if (rel_err > rel_tol) {
-                    printf("GRADIENT MISMATCH: conn %zu weight [%zu][%zu] "
+                    printf("GRADIENT MISMATCH: layer %zu weight [%zu][%zu] "
                            "analytic=%.6f numerical=%.6f rel_err=%.4f\n",
-                           c, i, j, analytic, numerical, rel_err);
+                           i, r, c, analytic, numerical, rel_err);
                     ok = LAMP_TEST_FAILED;
                 }
             }
         }
 
-        for (size_t i = 0; i < conn->bias->num_rows; ++i) {
-            LAMP_FLOAT_TYPE b_orig = conn->bias->elements[i];
+        for (size_t r = 0; r < params->bias->num_rows; ++r) {
+            LAMP_FLOAT_TYPE b_orig = params->bias->elements[r];
 
-            conn->bias->elements[i] = b_orig + eps;
+            params->bias->elements[r] = b_orig + eps;
             LAMP_FLOAT_TYPE loss_plus = lamp_nn_loss(nn, input, target);
-            conn->bias->elements[i] = b_orig - eps;
+            params->bias->elements[r] = b_orig - eps;
             LAMP_FLOAT_TYPE loss_minus = lamp_nn_loss(nn, input, target);
-            conn->bias->elements[i] = b_orig;
+            params->bias->elements[r] = b_orig;
 
             LAMP_FLOAT_TYPE numerical = (loss_plus - loss_minus) / (2.0f * eps) * 0.5f;
-            LAMP_FLOAT_TYPE analytic = conn->grad_b->elements[i];
+            LAMP_FLOAT_TYPE analytic = params->grad_b->elements[r];
             LAMP_FLOAT_TYPE rel_err =
                     fabs(analytic - numerical) / (fabs(analytic) + fabs(numerical) + 1e-6f);
             if (rel_err > rel_tol) {
-                printf("GRADIENT MISMATCH: conn %zu bias [%zu] "
+                printf("GRADIENT MISMATCH: layer %zu bias [%zu] "
                        "analytic=%.6f numerical=%.6f rel_err=%.4f\n",
-                       c, i, analytic, numerical, rel_err);
+                       i, r, analytic, numerical, rel_err);
                 ok = LAMP_TEST_FAILED;
             }
         }
